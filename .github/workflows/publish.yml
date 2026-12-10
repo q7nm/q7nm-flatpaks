@@ -1,0 +1,302 @@
+name: Publish Flatpak Repository
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes curl flatpak flatpak-builder ostree gnupg
+
+      - name: Detect changed applications
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          changed_apps="$RUNNER_TEMP/changed-apps.txt"
+          changed_paths="$RUNNER_TEMP/changed-paths.txt"
+          : > "$changed_apps"
+
+          rebuild_all=false
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            rebuild_all=true
+          elif [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            rebuild_all=true
+          else
+            git diff --name-only --no-renames "$BEFORE_SHA" "$CURRENT_SHA" > "$changed_paths"
+
+            if grep -Eq '^\.github/workflows/|^scripts/' "$changed_paths"; then
+              rebuild_all=true
+            else
+              awk -F/ '$1 == "apps" && NF >= 3 { print $2 }' "$changed_paths" | sort -u > "$changed_apps"
+            fi
+          fi
+
+          if [[ "$rebuild_all" == true && -d apps ]]; then
+            find apps -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort > "$changed_apps"
+          fi
+
+          echo "rebuild_all=$rebuild_all" >> "$GITHUB_OUTPUT"
+
+          if [[ -s "$changed_apps" ]]; then
+            echo "Applications selected for processing:"
+            cat "$changed_apps"
+          else
+            echo "No application directories changed."
+          fi
+
+      - name: Restore, build, and sign repository
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$FLATPAK_GPG_PRIVATE_KEY" ]]; then
+            echo "::error::The FLATPAK_GPG_PRIVATE_KEY repository secret is not configured."
+            exit 1
+          fi
+
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+
+          printf '%s' "$FLATPAK_GPG_PRIVATE_KEY" | gpg --batch --import
+          unset FLATPAK_GPG_PRIVATE_KEY
+
+          GPG_FINGERPRINT="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
+
+          if [[ -z "$GPG_FINGERPRINT" ]]; then
+            echo "::error::Could not determine the imported GPG key fingerprint."
+            exit 1
+          fi
+
+          PUBLIC_KEY_FILE="$RUNNER_TEMP/q7nm-flatpaks-public.gpg"
+          gpg --batch --export "$GPG_FINGERPRINT" > "$PUBLIC_KEY_FILE"
+          PUBLIC_KEY="$(base64 --wrap=0 < "$PUBLIC_KEY_FILE")"
+
+          COLLECTION_ID="io.github.q7nm.Flatpaks"
+          REPOSITORY_URL="https://q7nm.github.io/q7nm-flatpaks/repo"
+
+          mkdir -p site
+
+          # Restore the latest published commit for every ref. The shallow
+          # mirror avoids downloading old application history.
+          ostree init \
+            --repo=site/repo \
+            --mode=archive \
+            --collection-id="$COLLECTION_ID"
+
+          HTTP_STATUS="$(curl \
+            --location \
+            --silent \
+            --show-error \
+            --output /dev/null \
+            --write-out '%{http_code}' \
+            "$REPOSITORY_URL/summary")"
+
+          case "$HTTP_STATUS" in
+            200)
+              ostree --repo=site/repo remote add \
+                --gpg-import="$PUBLIC_KEY_FILE" \
+                --set=gpg-verify=true \
+                --set=gpg-verify-summary=true \
+                --collection-id="$COLLECTION_ID" \
+                published "$REPOSITORY_URL/"
+
+              ostree --repo=site/repo pull \
+                --mirror \
+                --depth=0 \
+                published
+
+              ostree --repo=site/repo remote delete published
+              ;;
+            404)
+              echo "::notice::No published repository exists yet; starting with an empty repository."
+              ;;
+            *)
+              echo "::error::Unexpected HTTP status while checking the published repository: $HTTP_STATUS"
+              exit 1
+              ;;
+          esac
+
+          remove_app_refs() {
+            local app_id="$1"
+            local ref_kind
+            local prefix
+
+            for ref_kind in app runtime; do
+              prefix="$ref_kind/$app_id/"
+              if ostree --repo=site/repo refs --list "$prefix" | grep -q .; then
+                echo "Removing published refs matching $prefix"
+                ostree --repo=site/repo refs --delete "$prefix"
+              fi
+            done
+          }
+
+          shopt -s nullglob
+          flathub_configured=false
+
+          while IFS= read -r app_id; do
+            [[ -n "$app_id" ]] || continue
+
+            if [[ ! "$app_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid application directory name: $app_id"
+              exit 1
+            fi
+
+            app_dir="apps/$app_id"
+
+            if [[ ! -d "$app_dir" ]]; then
+              echo "Application directory was removed: $app_id"
+              remove_app_refs "$app_id"
+              continue
+            fi
+
+            manifests=(
+              "$app_dir"/manifest.json
+              "$app_dir"/manifest.yaml
+              "$app_dir"/manifest.yml
+            )
+
+            if (( ${#manifests[@]} == 0 )); then
+              echo "No manifest remains for $app_id; removing its published refs."
+              remove_app_refs "$app_id"
+              continue
+            fi
+
+            if (( ${#manifests[@]} > 1 )); then
+              echo "::error::More than one manifest found in $app_dir. Keep exactly one manifest file."
+              exit 1
+            fi
+
+            manifest="${manifests[0]}"
+            manifest_id="$(flatpak-builder --show-manifest "$manifest" | python3 -c 'import json, sys; data = json.load(sys.stdin); print(data.get("id", data.get("app-id", "")))')"
+
+            if [[ "$manifest_id" != "$app_id" ]]; then
+              echo "::error::Manifest ID '$manifest_id' does not match directory name '$app_id'."
+              exit 1
+            fi
+
+            if [[ "$flathub_configured" == false ]]; then
+              flatpak remote-add --user --if-not-exists flathub \
+                https://dl.flathub.org/repo/flathub.flatpakrepo
+              flathub_configured=true
+            fi
+
+            build_dir="$RUNNER_TEMP/flatpak-build/$app_id"
+            state_dir="$RUNNER_TEMP/flatpak-builder-state/$app_id"
+            mkdir -p "$state_dir"
+
+            echo "::group::Building $app_id"
+            flatpak-builder \
+              --arch=x86_64 \
+              --force-clean \
+              --disable-rofiles-fuse \
+              --state-dir="$state_dir" \
+              --install-deps-from=flathub \
+              --user \
+              --default-branch=stable \
+              --collection-id="$COLLECTION_ID" \
+              --gpg-sign="$GPG_FINGERPRINT" \
+              --gpg-homedir="$GNUPGHOME" \
+              --repo=site/repo \
+              "$build_dir" "$manifest"
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/changed-apps.txt"
+
+          flatpak build-update-repo \
+            --title="q7nm Flatpaks" \
+            --comment="Personal Flatpak repository maintained by q7nm." \
+            --description="Flatpak applications developed and maintained by q7nm." \
+            --homepage="https://github.com/q7nm/q7nm-flatpaks" \
+            --default-branch=stable \
+            --collection-id="$COLLECTION_ID" \
+            --deploy-collection-id \
+            --prune \
+            --prune-depth=0 \
+            --gpg-sign="$GPG_FINGERPRINT" \
+            --gpg-homedir="$GNUPGHOME" \
+            site/repo
+
+          test -f site/repo/config
+          test -f site/repo/summary
+          test -f site/repo/summary.sig
+
+          cat > site/q7nm.flatpakrepo <<EOF
+          [Flatpak Repo]
+          Version=1
+          Title=q7nm Flatpaks
+          Url=https://q7nm.github.io/q7nm-flatpaks/repo/
+          Homepage=https://github.com/q7nm/q7nm-flatpaks
+          Comment=Personal Flatpak repository maintained by q7nm.
+          Description=Flatpak applications developed and maintained by q7nm.
+          DefaultBranch=stable
+          GPGKey=$PUBLIC_KEY
+          DeploySideloadCollectionID=$COLLECTION_ID
+          EOF
+
+          cat > site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+            <head>
+              <meta charset="utf-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1">
+              <title>q7nm Flatpaks</title>
+            </head>
+            <body>
+              <main>
+                <h1>q7nm Flatpaks</h1>
+                <p>A personal Flatpak repository for applications developed and maintained by q7nm.</p>
+                <p><a href="./q7nm.flatpakrepo">Add q7nm Flatpaks to Flatpak</a></p>
+                <p>Repository endpoint: <a href="./repo/">./repo/</a></p>
+                <p>Applications will appear here as they are published.</p>
+              </main>
+            </body>
+          </html>
+          HTML
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
